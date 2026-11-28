@@ -1,6 +1,8 @@
 import { readPsd, type Layer } from "ag-psd";
-import { pixelDataToImageData } from "@/lib/psd-utils";
+import { initAgPsdWorker, pixelDataToImageData } from "@/lib/psd-utils";
 import type { WorkerResponse } from "@/lib/worker-types";
+
+initAgPsdWorker();
 
 interface PsdFlattenPayload {
   fileName: string;

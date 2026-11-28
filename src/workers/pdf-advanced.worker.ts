@@ -494,8 +494,8 @@ workerScope.onmessage = async (event) => {
         if (pdfs.length < 2) throw new Error("Drop two PDF files (Original + Revised) to compare.");
 
         const [txtA, txtB] = await Promise.all([
-          extractPdfPagesText(pdfs[0].buffer),
-          extractPdfPagesText(pdfs[1].buffer),
+          extractPdfPagesText(pdfs[0].buffer.slice(0)),
+          extractPdfPagesText(pdfs[1].buffer.slice(0)),
         ]);
         const maxPages = Math.min(15, Math.max(txtA.numPages, txtB.numPages));
         const zip = new JSZip();
@@ -503,8 +503,8 @@ workerScope.onmessage = async (event) => {
 
         for (let p = 1; p <= Math.min(txtA.numPages, txtB.numPages, maxPages); p++) {
           const [renA, renB] = await Promise.all([
-            renderPdfPageCanvas(pdfs[0].buffer, p, 1.5),
-            renderPdfPageCanvas(pdfs[1].buffer, p, 1.5),
+            renderPdfPageCanvas(pdfs[0].buffer.slice(0), p, 1.5),
+            renderPdfPageCanvas(pdfs[1].buffer.slice(0), p, 1.5),
           ]);
           const w = Math.max(renA.canvas.width, renB.canvas.width);
           const h = Math.max(renA.canvas.height, renB.canvas.height);

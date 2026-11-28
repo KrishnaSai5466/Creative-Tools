@@ -1,4 +1,15 @@
-import type { PixelData } from "ag-psd";
+import { initializeCanvas, type PixelData } from "ag-psd";
+
+let psdsInitialized = false;
+export function initAgPsdWorker(): void {
+  if (psdsInitialized) return;
+  psdsInitialized = true;
+  initializeCanvas(
+    (width, height) => new OffscreenCanvas(width, height) as unknown as HTMLCanvasElement,
+    undefined,
+    (width, height) => new ImageData(width, height)
+  );
+}
 
 /**
  * Convert ag-psd PixelData (8-bit, 16-bit, or float32 RGBA) into a standard DOM ImageData.

@@ -1,7 +1,9 @@
 import { readPsd, type Layer } from "ag-psd";
 import JSZip from "jszip";
-import { pixelDataToImageData } from "@/lib/psd-utils";
+import { initAgPsdWorker, pixelDataToImageData } from "@/lib/psd-utils";
 import type { WorkerResponse } from "@/lib/worker-types";
+
+initAgPsdWorker();
 
 interface PsdPayload {
   fileName: string;

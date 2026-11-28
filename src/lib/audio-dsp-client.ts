@@ -180,3 +180,47 @@ export async function recordScreenOrCameraClient(
     stream.getTracks().forEach((t) => t.stop());
   }
 }
+
+/**
+ * Rasterizes an uploaded SVG file to high-res PNG bytes on the main thread
+ * because Chromium's Web Worker createImageBitmap does not decode image/svg+xml.
+ */
+export async function rasterizeSvgFileToPng(
+  file: File,
+  targetSize = 1024
+): Promise<{ name: string; type: string; buffer: ArrayBuffer }> {
+  const rawSvg = await file.text();
+  const hasWidth = /<svg[^>]*\bwidth=/i.test(rawSvg);
+  const patched = hasWidth
+    ? rawSvg
+    : rawSvg.replace(/<svg\b/i, `<svg width="${targetSize}" height="${targetSize}"`);
+  const url = URL.createObjectURL(new Blob([patched], { type: "image/svg+xml" }));
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Could not rasterize SVG source image."));
+      el.src = url;
+    });
+    const maxDim = Math.max(img.naturalWidth || targetSize, img.naturalHeight || targetSize, 64);
+    const scale = targetSize / maxDim;
+    const w = Math.max(32, Math.round((img.naturalWidth || targetSize) * scale));
+    const h = Math.max(32, Math.round((img.naturalHeight || targetSize) * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas 2D context unavailable.");
+    ctx.drawImage(img, 0, 0, w, h);
+    const pngBlob = await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("SVG PNG encode failed."))), "image/png")
+    );
+    return {
+      name: file.name.replace(/\.svg$/i, ".png"),
+      type: "image/png",
+      buffer: await pngBlob.arrayBuffer(),
+    };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}

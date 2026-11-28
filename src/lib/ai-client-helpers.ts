@@ -230,15 +230,25 @@ export async function runVideoWatermarkTrackClient(
     const frameCount = Math.max(2, Math.min(240, Math.round(clipDuration * targetFps)));
     for (let i = 0; i < frameCount; i++) {
       if (aborted) throw new Error("Processing aborted by user.");
-      const t = Math.min(clipDuration - 0.001, (i / frameCount) * clipDuration);
-      await new Promise<void>((resolve) => {
-        const onSeeked = () => {
-          video.removeEventListener("seeked", onSeeked);
-          resolve();
-        };
-        video.addEventListener("seeked", onSeeked);
-        video.currentTime = Math.max(0, t);
-      });
+      const targetTime = Math.max(0, Math.min(clipDuration - 0.005, (i / frameCount) * clipDuration));
+      if (Math.abs(video.currentTime - targetTime) > 0.005) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            video.removeEventListener("seeked", done);
+            resolve();
+          };
+          video.addEventListener("seeked", done);
+          setTimeout(done, 800);
+          video.currentTime = targetTime;
+        });
+      } else if (video.readyState < 2) {
+        await new Promise<void>((resolve) => {
+          video.onloadeddata = () => resolve();
+        });
+      }
       ctx.drawImage(video, 0, 0, width, height);
       const rgbaCopy = new Uint8ClampedArray(ctx.getImageData(0, 0, width, height).data);
       frames.push({ rgba: rgbaCopy.buffer, width, height });

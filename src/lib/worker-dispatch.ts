@@ -1,5 +1,5 @@
 import type { ToolDefinition } from "@/config/tools-registry";
-import { decodeAudioToTransferablePcm } from "@/lib/audio-dsp-client";
+import { decodeAudioToTransferablePcm, rasterizeSvgFileToPng } from "@/lib/audio-dsp-client";
 import { parseSubtitles } from "@/lib/subtitle-core";
 import type { PdfPageInfo } from "@/lib/worker-types";
 
@@ -705,7 +705,12 @@ export async function prepareWorkerJob(
     }
     case "image-studio": {
       const prepared = await Promise.all(
-        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+        files.map(async (f) => {
+          if (tool.id === "img-favicon-pack" && f.name.toLowerCase().endsWith(".svg")) {
+            return rasterizeSvgFileToPng(f, 512);
+          }
+          return { name: f.name, type: f.type, buffer: await f.arrayBuffer() };
+        })
       );
       return {
         createWorker: () => new Worker(new URL("@/workers/image-studio.worker.ts", import.meta.url)),
@@ -779,7 +784,17 @@ export async function prepareWorkerJob(
     }
     case "design-font": {
       const prepared = await Promise.all(
-        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+        files.map(async (f) => {
+          const isSvg = f.name.toLowerCase().endsWith(".svg");
+          if (
+            isSvg &&
+            (tool.id === "app-asset-slicer" ||
+              (tool.id === "svg-recolor" && schemaValues.mode === "png"))
+          ) {
+            return rasterizeSvgFileToPng(f, 1024);
+          }
+          return { name: f.name, type: f.type, buffer: await f.arrayBuffer() };
+        })
       );
       return {
         createWorker: () => new Worker(new URL("@/workers/design-font.worker.ts", import.meta.url)),

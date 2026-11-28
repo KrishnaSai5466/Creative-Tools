@@ -36,33 +36,34 @@ function colorToCss(arg: unknown): string {
   return "#0f172a";
 }
 
-function drawOpsToSvgPath(data: number[]): string {
-  const { DrawOPS } = pdfjsLib as unknown as {
-    DrawOPS: {
-      moveTo: number;
-      lineTo: number;
-      curveTo: number;
-      quadraticCurveTo: number;
-      closePath: number;
-    };
-  };
+const DRAW_OPS = {
+  moveTo: 0,
+  lineTo: 1,
+  curveTo: 2,
+  quadraticCurveTo: 3,
+  closePath: 4,
+};
+
+function drawOpsToSvgPath(data: ArrayLike<number>): string {
   const cmds: string[] = [];
   for (let i = 0; i < data.length; ) {
     const op = data[i++];
-    if (op === DrawOPS.moveTo) {
-      cmds.push(`M${data[i++].toFixed(2)} ${data[i++].toFixed(2)}`);
-    } else if (op === DrawOPS.lineTo) {
-      cmds.push(`L${data[i++].toFixed(2)} ${data[i++].toFixed(2)}`);
-    } else if (op === DrawOPS.curveTo) {
+    if (op === DRAW_OPS.moveTo && i + 1 < data.length) {
+      cmds.push(`M${Number(data[i++]).toFixed(2)} ${Number(data[i++]).toFixed(2)}`);
+    } else if (op === DRAW_OPS.lineTo && i + 1 < data.length) {
+      cmds.push(`L${Number(data[i++]).toFixed(2)} ${Number(data[i++]).toFixed(2)}`);
+    } else if (op === DRAW_OPS.curveTo && i + 5 < data.length) {
       cmds.push(
-        `C${data[i++].toFixed(2)} ${data[i++].toFixed(2)} ${data[i++].toFixed(2)} ${data[i++].toFixed(2)} ${data[i++].toFixed(2)} ${data[i++].toFixed(2)}`
+        `C${Number(data[i++]).toFixed(2)} ${Number(data[i++]).toFixed(2)} ${Number(data[i++]).toFixed(2)} ${Number(data[i++]).toFixed(2)} ${Number(data[i++]).toFixed(2)} ${Number(data[i++]).toFixed(2)}`
       );
-    } else if (op === DrawOPS.quadraticCurveTo) {
+    } else if (op === DRAW_OPS.quadraticCurveTo && i + 3 < data.length) {
       cmds.push(
-        `Q${data[i++].toFixed(2)} ${data[i++].toFixed(2)} ${data[i++].toFixed(2)} ${data[i++].toFixed(2)}`
+        `Q${Number(data[i++]).toFixed(2)} ${Number(data[i++]).toFixed(2)} ${Number(data[i++]).toFixed(2)} ${Number(data[i++]).toFixed(2)}`
       );
-    } else if (op === DrawOPS.closePath) {
+    } else if (op === DRAW_OPS.closePath) {
       cmds.push("Z");
+    } else {
+      break;
     }
   }
   return cmds.join(" ");
