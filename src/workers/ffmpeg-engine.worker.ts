@@ -1,5 +1,3 @@
-import { FFmpeg } from "@ffmpeg/ffmpeg";
-import { toBlobURL } from "@ffmpeg/util";
 import JSZip from "jszip";
 import {
   baseName,
@@ -7,6 +5,90 @@ import {
   type FfmpegInputSpec,
 } from "@/lib/ffmpeg-recipes";
 import { toTransferableBuffer, type WorkerResponse } from "@/lib/worker-types";
+
+interface RawFfmpegCore {
+  FS: {
+    writeFile: (path: string, data: Uint8Array) => void;
+    readFile: (path: string) => Uint8Array | string;
+    unlink: (path: string) => void;
+    mkdir: (path: string) => void;
+    readdir: (path: string) => string[];
+    stat: (path: string) => { mode: number };
+    isDir: (mode: number) => boolean;
+  };
+  setLogger: (fn: (ev: { type: string; message: string }) => void) => void;
+  setProgress: (fn: (ev: { progress: number; time: number }) => void) => void;
+  setTimeout: (ms: number) => void;
+  exec: (...args: string[]) => number;
+  reset: () => void;
+  ret: number;
+}
+
+class DirectFfmpeg {
+  loaded = false;
+  private core: RawFfmpegCore;
+  private logListeners = new Set<(ev: { type: string; message: string }) => void>();
+  private progressListeners = new Set<(ev: { progress: number; time: number }) => void>();
+
+  constructor(core: RawFfmpegCore) {
+    this.core = core;
+    this.loaded = true;
+    this.core.setLogger((ev) => {
+      for (const cb of this.logListeners) cb(ev);
+    });
+    this.core.setProgress((ev) => {
+      for (const cb of this.progressListeners) cb(ev);
+    });
+  }
+
+  on(event: "log", cb: (ev: { type: string; message: string }) => void): void;
+  on(event: "progress", cb: (ev: { progress: number; time: number }) => void): void;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  on(event: string, cb: (ev: any) => void): void {
+    if (event === "log") this.logListeners.add(cb);
+    else if (event === "progress") this.progressListeners.add(cb);
+  }
+
+  off(event: "log", cb: (ev: { type: string; message: string }) => void): void;
+  off(event: "progress", cb: (ev: { progress: number; time: number }) => void): void;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  off(event: string, cb: (ev: any) => void): void {
+    if (event === "log") this.logListeners.delete(cb);
+    else if (event === "progress") this.progressListeners.delete(cb);
+  }
+
+  async createDir(path: string) {
+    this.core.FS.mkdir(path);
+  }
+
+  async writeFile(path: string, data: Uint8Array) {
+    this.core.FS.writeFile(path, data);
+  }
+
+  async readFile(path: string): Promise<Uint8Array | string> {
+    return this.core.FS.readFile(path);
+  }
+
+  async deleteFile(path: string) {
+    this.core.FS.unlink(path);
+  }
+
+  async listDir(path: string): Promise<{ name: string; isDir: boolean }[]> {
+    const names = this.core.FS.readdir(path);
+    return names.map((name) => {
+      const st = this.core.FS.stat(`${path.replace(/\/$/, "")}/${name}`);
+      return { name, isDir: this.core.FS.isDir(st.mode) };
+    });
+  }
+
+  async exec(args: string[]): Promise<number> {
+    this.core.setTimeout(-1);
+    this.core.exec(...args);
+    const code = this.core.ret;
+    this.core.reset();
+    return code;
+  }
+}
 
 interface InputFile {
   name: string;
@@ -17,6 +99,8 @@ interface InputFile {
 interface FfmpegWorkerPayload {
   action: string;
   files: InputFile[];
+  frameBuffers?: ArrayBuffer[];
+  targetFps?: number;
   [key: string]: unknown;
 }
 
@@ -25,23 +109,46 @@ const workerScope = self as unknown as {
   postMessage: (msg: WorkerResponse, transfer?: Transferable[]) => void;
 };
 
-let ffmpegInstance: FFmpeg | null = null;
-let ffmpegLoadPromise: Promise<FFmpeg> | null = null;
+let ffmpegInstance: DirectFfmpeg | null = null;
+let ffmpegLoadPromise: Promise<DirectFfmpeg> | null = null;
 let fontsLoaded = false;
 
-async function getLoadedFfmpeg(): Promise<FFmpeg> {
+async function getLoadedFfmpeg(): Promise<DirectFfmpeg> {
   if (ffmpegInstance?.loaded) return ffmpegInstance;
   if (!ffmpegLoadPromise) {
     ffmpegLoadPromise = (async () => {
       const origin = self.location.origin;
-      const ffmpeg = new FFmpeg();
-      const [coreURL, wasmURL] = await Promise.all([
-        toBlobURL(`${origin}/ffmpeg/ffmpeg-core.js`, "text/javascript"),
-        toBlobURL(`${origin}/ffmpeg/ffmpeg-core.wasm`, "application/wasm"),
-      ]);
-      await ffmpeg.load({ coreURL, wasmURL });
-      ffmpegInstance = ffmpeg;
-      return ffmpeg;
+      const g = self as unknown as {
+        importScripts?: (...urls: string[]) => void;
+        createFFmpegCore?: (opts: Record<string, unknown>) => Promise<RawFfmpegCore>;
+      };
+
+      let factory = g.createFFmpegCore;
+      if (!factory) {
+        if (typeof g.importScripts === "function") {
+          g.importScripts(`${origin}/ffmpeg/ffmpeg-core.umd.js`);
+          factory = g.createFFmpegCore;
+        } else {
+          const esm = (await import(
+            /* webpackIgnore: true */ `${origin}/ffmpeg/ffmpeg-core.js`
+          )) as {
+            default?: (opts: Record<string, unknown>) => Promise<RawFfmpegCore>;
+          };
+          factory = esm.default;
+        }
+      }
+      if (!factory) {
+        throw new Error("Failed to initialize FFmpeg WASM factory.");
+      }
+
+      const wasmResp = await fetch(`${origin}/ffmpeg/ffmpeg-core.wasm`);
+      if (!wasmResp.ok) {
+        throw new Error(`Failed to fetch ffmpeg-core.wasm (${wasmResp.status}).`);
+      }
+      const wasmBinary = await wasmResp.arrayBuffer();
+      const core = await factory({ wasmBinary });
+      ffmpegInstance = new DirectFfmpeg(core);
+      return ffmpegInstance;
     })().catch((err) => {
       ffmpegLoadPromise = null;
       throw err;
@@ -50,7 +157,7 @@ async function getLoadedFfmpeg(): Promise<FFmpeg> {
   return ffmpegLoadPromise;
 }
 
-async function ensureFontInMemFs(ffmpeg: FFmpeg) {
+async function ensureFontInMemFs(ffmpeg: DirectFfmpeg) {
   if (fontsLoaded) return;
   try {
     await ffmpeg.createDir("/fonts");
@@ -81,7 +188,7 @@ function secToEdlTc(sec: number, fps = 24): string {
 }
 
 async function execChecked(
-  ffmpeg: FFmpeg,
+  ffmpeg: DirectFfmpeg,
   args: string[],
   logSink: string[],
   label: string
@@ -103,7 +210,7 @@ workerScope.onmessage = async (event) => {
     return;
   }
 
-  let ffmpeg: FFmpeg | null = null;
+  let ffmpeg: DirectFfmpeg | null = null;
   const writtenPaths: string[] = [];
 
   try {
@@ -139,6 +246,73 @@ workerScope.onmessage = async (event) => {
         await activeFfmpeg.writeFile(fsPath, new Uint8Array(f.buffer));
         writtenPaths.push(fsPath);
         stagedInputs.push({ fsPath, originalName: f.name, ext: rawExt });
+      }
+
+      if (action === "internal-extract-mono-16k") {
+        const outPath = "/mono16k.wav";
+        writtenPaths.push(outPath);
+        await execChecked(
+          activeFfmpeg,
+          ["-i", stagedInputs[0].fsPath, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", outPath],
+          logs,
+          action
+        );
+        const rawOut = asUint8(await activeFfmpeg.readFile(outPath));
+        const buf = toTransferableBuffer(rawOut);
+        workerScope.postMessage(
+          { type: "success", fileName: "mono16k.wav", mimeType: "audio/wav", buffer: buf },
+          [buf]
+        );
+        return;
+      }
+
+      if (action === "internal-mux-clean-frames") {
+        const frameBufs = payload.frameBuffers || [];
+        const fps = Number(payload.targetFps || 12);
+        for (let i = 0; i < frameBufs.length; i++) {
+          const p = `/f_${String(i + 1).padStart(5, "0")}.jpg`;
+          await activeFfmpeg.writeFile(p, new Uint8Array(frameBufs[i]));
+          writtenPaths.push(p);
+        }
+        const outPath = "/cleaned.mp4";
+        writtenPaths.push(outPath);
+        await execChecked(
+          activeFfmpeg,
+          [
+            "-framerate",
+            String(fps),
+            "-i",
+            "/f_%05d.jpg",
+            "-i",
+            stagedInputs[0].fsPath,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a?",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+            "-shortest",
+            outPath,
+          ],
+          logs,
+          action
+        );
+        const rawOut = asUint8(await activeFfmpeg.readFile(outPath));
+        const buf = toTransferableBuffer(rawOut);
+        workerScope.postMessage(
+          {
+            type: "success",
+            fileName: `${baseName(files[0].name)}-clean.mp4`,
+            mimeType: "video/mp4",
+            buffer: buf,
+          },
+          [buf]
+        );
+        return;
       }
 
       const plan = buildFfmpegRecipe(action, stagedInputs, payload);
@@ -347,9 +521,15 @@ workerScope.onmessage = async (event) => {
       activeFfmpeg.off("progress", onProgress);
     }
   } catch (err) {
+    const msg =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string"
+        ? err
+        : "FFmpeg processing failed.";
     workerScope.postMessage({
       type: "error",
-      message: err instanceof Error ? err.message : "FFmpeg processing failed.",
+      message: msg,
     });
   } finally {
     if (ffmpeg?.loaded) {

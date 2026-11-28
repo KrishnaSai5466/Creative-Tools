@@ -57,42 +57,34 @@ export async function extractMono16kPcm(
   }
 
   onProgress?.(10, "Extracting audio track via FFmpeg WASM...");
-  const [{ FFmpeg }, { toBlobURL }] = await Promise.all([
-    import("@ffmpeg/ffmpeg"),
-    import("@ffmpeg/util"),
-  ]);
-  const ffmpeg = new FFmpeg();
-  const origin = window.location.origin;
-  const [coreURL, wasmURL] = await Promise.all([
-    toBlobURL(`${origin}/ffmpeg/ffmpeg-core.js`, "text/javascript"),
-    toBlobURL(`${origin}/ffmpeg/ffmpeg-core.wasm`, "application/wasm"),
-  ]);
-  await ffmpeg.load({ coreURL, wasmURL });
-  const ext = (file.name.split(".").pop() || "mp4").toLowerCase();
-  const inName = `input.${ext}`;
-  const outName = "mono16k.wav";
-  await ffmpeg.writeFile(inName, new Uint8Array(await file.arrayBuffer()));
-  const code = await ffmpeg.exec([
-    "-i",
-    inName,
-    "-vn",
-    "-ac",
-    "1",
-    "-ar",
-    "16000",
-    "-c:a",
-    "pcm_s16le",
-    outName,
-  ]);
-  if (code !== 0) {
-    throw new Error("Could not extract an audio stream from this file.");
-  }
-  const wavData = await ffmpeg.readFile(outName);
-  const bytes =
-    typeof wavData === "string" ? new TextEncoder().encode(wavData) : wavData;
-  await ffmpeg.deleteFile(inName).catch(() => {});
-  await ffmpeg.deleteFile(outName).catch(() => {});
-  const { samples, sampleRate } = decodeWavPcm16(bytes);
+  const fileBuf = await file.arrayBuffer();
+  const wavBytes = await new Promise<Uint8Array>((resolve, reject) => {
+    const worker = new Worker(new URL("@/workers/ffmpeg-engine.worker.ts", import.meta.url));
+    worker.onmessage = (ev: MessageEvent) => {
+      const msg = ev.data;
+      if (msg.type === "progress") {
+        onProgress?.(10 + Math.round((Number(msg.percent || 0) / 100) * 15), msg.stage || "Extracting audio...");
+      } else if (msg.type === "success") {
+        worker.terminate();
+        resolve(new Uint8Array(msg.buffer));
+      } else if (msg.type === "error") {
+        worker.terminate();
+        reject(new Error(msg.message || "Could not extract an audio stream from this file."));
+      }
+    };
+    worker.onerror = () => {
+      worker.terminate();
+      reject(new Error("FFmpeg worker failed during audio extraction."));
+    };
+    worker.postMessage(
+      {
+        action: "internal-extract-mono-16k",
+        files: [{ name: file.name, type: file.type, buffer: fileBuf }],
+      },
+      [fileBuf]
+    );
+  });
+  const { samples, sampleRate } = decodeWavPcm16(wavBytes);
   return {
     samples,
     sampleRate,
@@ -133,7 +125,11 @@ export async function tryBrowserBuiltinLanguageAi(params: {
         ? await g.Summarizer.availability()
         : "available";
       if (avail === "available" || avail === "readily") {
-        const inst = await g.Summarizer.create({ type: "key-points", length: "medium" });
+        const inst = await g.Summarizer.create({
+          type: "key-points",
+          length: "medium",
+          outputLanguage: "en",
+        });
         try {
           const out = await inst.summarize(params.text.slice(0, 24000));
           if (out?.trim()) return out;
@@ -319,75 +315,54 @@ export async function runVideoWatermarkTrackClient(
   if (aborted) throw new Error("Processing aborted by user.");
 
   setStage("Re-encoding cleaned video & copying original audio via FFmpeg...", 72);
-  const [{ FFmpeg }, { toBlobURL }] = await Promise.all([
-    import("@ffmpeg/ffmpeg"),
-    import("@ffmpeg/util"),
-  ]);
-  const ffmpeg = new FFmpeg();
-  const origin = window.location.origin;
-  const [coreURL, wasmURL] = await Promise.all([
-    toBlobURL(`${origin}/ffmpeg/ffmpeg-core.js`, "text/javascript"),
-    toBlobURL(`${origin}/ffmpeg/ffmpeg-core.wasm`, "application/wasm"),
-  ]);
-  await ffmpeg.load({ coreURL, wasmURL });
-
-  const ext = (file.name.split(".").pop() || "mp4").toLowerCase();
-  const origName = `orig.${ext}`;
-  await ffmpeg.writeFile(origName, new Uint8Array(await file.arrayBuffer()));
-
-  for (let i = 0; i < inpaintedFrames.length; i++) {
-    const padded = String(i + 1).padStart(5, "0");
-    await ffmpeg.writeFile(`f_${padded}.jpg`, inpaintedFrames[i]);
-  }
-
-  setStage("Muxing final MP4 stream...", 88);
-  const outName = "cleaned.mp4";
-  try {
-    const code = await ffmpeg.exec([
-      "-framerate",
-      String(targetFps),
-      "-i",
-      "f_%05d.jpg",
-      "-i",
-      origName,
-      "-map",
-      "0:v:0",
-      "-map",
-      "1:a?",
-      "-c:v",
-      "libx264",
-      "-pix_fmt",
-      "yuv420p",
-      "-c:a",
-      "copy",
-      "-shortest",
-      outName,
-    ]);
-    if (code !== 0) {
-      throw new Error("FFmpeg failed to re-encode cleaned video frames.");
-    }
-
-    const outData = await ffmpeg.readFile(outName);
-    const outBytes =
-      typeof outData === "string" ? new TextEncoder().encode(outData) : outData;
-    const blob = new Blob([new Uint8Array(outBytes)], { type: "video/mp4" });
-    const base = file.name.replace(/\.[^/.]+$/, "") || "video";
-    return {
-      blob,
-      url: URL.createObjectURL(blob),
-      fileName: `${base}-clean.mp4`,
-      meta: {
-        framesProcessed: inpaintedFrames.length,
-        fps: targetFps,
-        resolution: `${width}x${height}`,
-      },
+  const origBuf = await file.arrayBuffer();
+  const frameBuffers = inpaintedFrames.map((f) => new Uint8Array(f).buffer);
+  const outBytes = await new Promise<Uint8Array>((resolve, reject) => {
+    const worker = new Worker(new URL("@/workers/ffmpeg-engine.worker.ts", import.meta.url));
+    activeWorker = worker;
+    worker.onmessage = (ev: MessageEvent) => {
+      const msg = ev.data;
+      if (msg.type === "progress") {
+        setStage(
+          msg.stage || "Muxing final MP4 stream...",
+          72 + Math.round((Number(msg.percent || 0) / 100) * 26)
+        );
+      } else if (msg.type === "success") {
+        worker.terminate();
+        activeWorker = null;
+        resolve(new Uint8Array(msg.buffer));
+      } else if (msg.type === "error") {
+        worker.terminate();
+        activeWorker = null;
+        reject(new Error(msg.message || "FFmpeg failed to re-encode cleaned video frames."));
+      }
     };
-  } finally {
-    await ffmpeg.deleteFile(origName).catch(() => {});
-    await ffmpeg.deleteFile(outName).catch(() => {});
-    for (let i = 0; i < inpaintedFrames.length; i++) {
-      await ffmpeg.deleteFile(`f_${String(i + 1).padStart(5, "0")}.jpg`).catch(() => {});
-    }
-    ffmpeg.terminate();
-  }
+    worker.onerror = () => {
+      worker.terminate();
+      activeWorker = null;
+      reject(new Error("FFmpeg worker crashed during video muxing."));
+    };
+    worker.postMessage(
+      {
+        action: "internal-mux-clean-frames",
+        files: [{ name: file.name, type: file.type, buffer: origBuf }],
+        frameBuffers,
+        targetFps,
+      },
+      [origBuf, ...frameBuffers]
+    );
+  });
+
+  const blob = new Blob([new Uint8Array(outBytes)], { type: "video/mp4" });
+  const base = file.name.replace(/\.[^/.]+$/, "") || "video";
+  return {
+    blob,
+    url: URL.createObjectURL(blob),
+    fileName: `${base}-clean.mp4`,
+    meta: {
+      framesProcessed: inpaintedFrames.length,
+      fps: targetFps,
+      resolution: `${width}x${height}`,
+    },
+  };
 }
