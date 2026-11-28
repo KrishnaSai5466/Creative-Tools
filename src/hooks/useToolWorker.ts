@@ -13,15 +13,19 @@ export interface WorkerResult {
 export function useToolWorker() {
   const workerRef = useRef<Worker | null>(null);
   const resultUrlRef = useRef<string | null>(null);
+  const clientAbortRef = useRef<(() => void) | null>(null);
   const [status, setStatus] = useState<"idle" | "running" | "done" | "error">("idle");
   const [progress, setProgress] = useState(0);
   const [stage, setStage] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<WorkerResult | null>(null);
+  const [canStopClientTask, setCanStopClientTask] = useState(false);
 
   const cleanupWorker = useCallback(() => {
     workerRef.current?.terminate();
     workerRef.current = null;
+    clientAbortRef.current = null;
+    setCanStopClientTask(false);
   }, []);
 
   const revokeUrl = useCallback(() => {
@@ -96,6 +100,61 @@ export function useToolWorker() {
     [cleanupWorker, revokeUrl]
   );
 
+  const runClientTask = useCallback(
+    async (
+      executor: (helpers: {
+        setStage: (s: string, pct: number) => void;
+        registerAbort: (fn: () => void) => void;
+      }) => Promise<WorkerResult>,
+      onComplete?: (res: WorkerResult) => void
+    ) => {
+      cleanupWorker();
+      revokeUrl();
+      setStatus("running");
+      setProgress(10);
+      setStage("Running locally in browser memory...");
+      setError(null);
+      setResult(null);
+
+      try {
+        const res = await executor({
+          setStage: (s, pct) => {
+            setStage(s);
+            setProgress(pct);
+          },
+          registerAbort: (fn) => {
+            clientAbortRef.current = fn;
+            setCanStopClientTask(true);
+          },
+        });
+        resultUrlRef.current = res.url;
+        setResult(res);
+        setProgress(100);
+        setStage("Done — 0 bytes uploaded");
+        setStatus("done");
+        clientAbortRef.current = null;
+        setCanStopClientTask(false);
+        onComplete?.(res);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Local media task failed.");
+        setStatus("error");
+        clientAbortRef.current = null;
+        setCanStopClientTask(false);
+      }
+    },
+    [cleanupWorker, revokeUrl]
+  );
+
+  const stopClientTask = useCallback(() => {
+    clientAbortRef.current?.();
+  }, []);
+
+  const setClientError = useCallback((msg: string) => {
+    cleanupWorker();
+    setError(msg);
+    setStatus("error");
+  }, [cleanupWorker]);
+
   const reset = useCallback(() => {
     cleanupWorker();
     revokeUrl();
@@ -106,5 +165,17 @@ export function useToolWorker() {
     setResult(null);
   }, [cleanupWorker, revokeUrl]);
 
-  return { run, reset, status, progress, stage, error, result };
+  return {
+    run,
+    runClientTask,
+    stopClientTask,
+    canStopClientTask,
+    setClientError,
+    reset,
+    status,
+    progress,
+    stage,
+    error,
+    result,
+  };
 }

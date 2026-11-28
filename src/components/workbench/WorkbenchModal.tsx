@@ -1,13 +1,15 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, Download, Loader2, ShieldCheck, Upload, X } from "lucide-react";
+import dynamic from "next/dynamic";
+import { AlertTriangle, Camera, CheckCircle2, Download, Loader2, ShieldCheck, Upload, X } from "lucide-react";
 import type { ToolDefinition } from "@/config/tools-registry";
 import { getStudioById } from "@/config/studios";
 import type { PdfPageInfo } from "@/lib/worker-types";
 import { useToolWorker, type WorkerResult } from "@/hooks/useToolWorker";
 import { useStudio } from "@/context/StudioContext";
 import { sfx, triggerConfetti } from "@/lib/feedback";
+import { captureVideoFrameClient, recordScreenOrCameraClient } from "@/lib/audio-dsp-client";
 import {
   DEFAULT_TOOL_OPTIONS,
   prepareWorkerJob,
@@ -15,6 +17,13 @@ import {
   type ToolOptionsState,
 } from "@/lib/worker-dispatch";
 import { ToolOptionsPanel } from "@/components/workbench/ToolOptionsPanel";
+import { MaskBrushCanvas, type PaintedMaskPayload } from "@/components/workbench/MaskBrushCanvas";
+import { VideoBoxPicker } from "@/components/workbench/VideoBoxPicker";
+import type { BoundingBox } from "@/lib/ai-vision-math";
+
+const ModelViewerPreview = dynamic(() => import("@/components/workbench/ModelViewerPreview"), {
+  ssr: false,
+});
 
 interface WorkbenchModalProps {
   tool: ToolDefinition | null;
@@ -25,13 +34,31 @@ interface WorkbenchModalProps {
 export function WorkbenchModal({ tool, initialFiles = [], onClose }: WorkbenchModalProps) {
   const [files, setFiles] = useState<File[]>(initialFiles);
   const [opts, setOpts] = useState<ToolOptionsState>(DEFAULT_TOOL_OPTIONS);
+  const [schemaValues, setSchemaValues] = useState<Record<string, string | number | boolean>>({});
   const [initialReorderPages, setInitialReorderPages] = useState<ReorderGridItem[]>([]);
   const [inspectLoading, setInspectLoading] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [cameraActive, setCameraActive] = useState(false);
+  const [paintedMask, setPaintedMask] = useState<PaintedMaskPayload | null>(null);
+  const [videoBox, setVideoBox] = useState<BoundingBox>({ x: 0.72, y: 0.82, w: 0.22, h: 0.11 });
 
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const { run, reset, status, progress, stage, error, result } = useToolWorker();
+  const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const {
+    run,
+    runClientTask,
+    stopClientTask,
+    canStopClientTask,
+    setClientError,
+    reset,
+    status,
+    progress,
+    stage,
+    error,
+    result,
+  } = useToolWorker();
   const { recordRun, pushToast } = useStudio();
 
   useEffect(() => {
@@ -41,11 +68,60 @@ export function WorkbenchModal({ tool, initialFiles = [], onClose }: WorkbenchMo
       aesMode:
         initialFiles[0]?.name.toLowerCase().endsWith(".ctenc") ? "decrypt" : "encrypt",
     });
+    const nextSchema: Record<string, string | number | boolean> = {};
+    for (const field of tool?.optionsSchema ?? []) {
+      nextSchema[field.key] = field.defaultValue;
+    }
+    setSchemaValues(nextSchema);
     setInitialReorderPages([]);
     setInspectError(null);
     setInspectLoading(false);
+    setPaintedMask(null);
+    setVideoBox({ x: 0.72, y: 0.82, w: 0.22, h: 0.11 });
+    cameraStreamRef.current?.getTracks().forEach((t) => t.stop());
+    cameraStreamRef.current = null;
+    setCameraActive(false);
     reset();
-  }, [tool?.id, initialFiles, reset]);
+  }, [tool?.id, tool?.optionsSchema, initialFiles, reset]);
+
+  const stopCamera = () => {
+    cameraStreamRef.current?.getTracks().forEach((t) => t.stop());
+    cameraStreamRef.current = null;
+    setCameraActive(false);
+  };
+
+  const startCamera = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+      cameraStreamRef.current = stream;
+      setCameraActive(true);
+      requestAnimationFrame(() => {
+        if (videoPreviewRef.current) {
+          videoPreviewRef.current.srcObject = stream;
+          videoPreviewRef.current.play().catch(() => {});
+        }
+      });
+    } catch (err) {
+      setClientError(err instanceof Error ? err.message : "Could not open device camera.");
+    }
+  };
+
+  const snapCameraFrame = async () => {
+    const vid = videoPreviewRef.current;
+    if (!vid) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = vid.videoWidth || 1280;
+    canvas.height = vid.videoHeight || 720;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, "image/jpeg", 0.92));
+    if (blob) {
+      const snapFile = new File([blob], `camera-scan-${files.length + 1}.jpg`, { type: "image/jpeg" });
+      setFiles((prev) => [...prev, snapFile]);
+      sfx.playPop(640);
+    }
+  };
 
   useEffect(() => {
     if (!tool) return;
@@ -128,17 +204,105 @@ export function WorkbenchModal({ tool, initialFiles = [], onClose }: WorkbenchMo
   };
 
   const handleRun = async () => {
-    const job = await prepareWorkerJob(tool, files, opts);
-    if (!job) return;
-    sfx.playPop(520);
-    run(job.createWorker, job.payload, job.transferables, (res) => onWorkerDone(job.filesCount, res));
+    if (tool.workerId === "client-3d") {
+      sfx.playPop(520);
+      await runClientTask(
+        async ({ setStage }) => {
+          const { renderTurntableClient } = await import("@/lib/turntable-client");
+          return renderTurntableClient(
+            files[0],
+            schemaValues.mode === "webm-360" ? "webm-360" : "png",
+            Number(schemaValues.resolution || 1024),
+            schemaValues.bgMode === "studio-dark" ? "studio-dark" : "transparent",
+            setStage
+          );
+        },
+        (res) => onWorkerDone(files.length, res)
+      );
+      return;
+    }
+
+    if (tool.workerId === "client-media") {
+      sfx.playPop(520);
+      await runClientTask(
+        async ({ setStage, registerAbort }) => {
+          if (tool.id === "video-frame-grab") {
+            setStage("Decoding video frame in browser...", 45);
+            return captureVideoFrameClient(
+              files[0],
+              Number(schemaValues.timeSec ?? 1),
+              schemaValues.format === "jpeg" ? "jpeg" : "png"
+            );
+          }
+          return recordScreenOrCameraClient(
+            schemaValues.source === "camera" ? "camera" : "screen",
+            schemaValues.includeAudio !== false,
+            Number(schemaValues.durationLimitSec ?? 60),
+            setStage,
+            registerAbort
+          );
+        },
+        (res) => onWorkerDone(Math.max(1, files.length), res)
+      );
+      return;
+    }
+
+    if (tool.workerId === "client-video-track") {
+      sfx.playPop(520);
+      await runClientTask(
+        async ({ setStage, registerAbort }) => {
+          const { runVideoWatermarkTrackClient } = await import("@/lib/ai-client-helpers");
+          return runVideoWatermarkTrackClient(
+            files[0],
+            videoBox,
+            {
+              fps: Number(schemaValues.fps ?? 12),
+              maxSeconds: Number(schemaValues.maxSeconds ?? 12),
+              searchRadius: Number(schemaValues.searchRadius ?? 32),
+            },
+            setStage,
+            registerAbort
+          );
+        },
+        (res) => onWorkerDone(files.length, res)
+      );
+      return;
+    }
+
+    try {
+      const job = await prepareWorkerJob(tool, files, opts, schemaValues, {
+        maskBytes: paintedMask?.maskBytes,
+        maskWidth: paintedMask?.width,
+        maskHeight: paintedMask?.height,
+      });
+      if (!job) return;
+      sfx.playPop(520);
+      run(job.createWorker, job.payload, job.transferables, (res) => onWorkerDone(job.filesCount, res));
+    } catch (err) {
+      setClientError(err instanceof Error ? err.message : "Failed to prepare file for worker.");
+    }
   };
 
-  const allowNoFile = tool.workerId === "qr-barcode-tool" && opts.qrMode === "generate";
+  const allowNoFile =
+    (tool.workerId === "qr-barcode-tool" && opts.qrMode === "generate") ||
+    (tool.id === "img-base64" && schemaValues.mode === "decode") ||
+    (tool.id === "text-to-audio" && String(schemaValues.textInput ?? "").trim().length > 0) ||
+    tool.id === "video-screen-record";
+
+  const schemaRequiredMissing = Boolean(
+    tool.optionsSchema?.some(
+      (f) =>
+        f.type === "text" &&
+        f.required &&
+        String(schemaValues[f.key] ?? f.defaultValue).trim().length === 0
+    )
+  );
 
   const runBlocked =
     (!allowNoFile && files.length === 0) ||
     status === "running" ||
+    schemaRequiredMissing ||
+    (tool.id === "img-remove-watermark" && !paintedMask) ||
     (tool.workerId === "qr-barcode-tool" &&
       opts.qrMode === "generate" &&
       opts.qrText.trim().length === 0) ||
@@ -215,35 +379,81 @@ export function WorkbenchModal({ tool, initialFiles = [], onClose }: WorkbenchMo
           </div>
         ) : (
           <div className="space-y-4">
-            <div
-              onClick={() => inputRef.current?.click()}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                const dropped = Array.from(e.dataTransfer.files);
-                if (dropped.length) setFiles(tool.multiple ? [...files, ...dropped] : [dropped[0]]);
-              }}
-              className="neo-recessed flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-400/40 p-6 text-center transition hover:border-[var(--accent-1)]"
-            >
-              <Upload className="mb-2 h-8 w-8 text-[var(--accent-1)]" />
-              <p className="text-sm font-semibold">
-                Drop {tool.multiple ? "one or more files" : "your file"} here, or click to browse
-              </p>
-              <p className="mt-1 text-xs text-[var(--text-muted)]">
-                Accepted: {tool.accepts.join(", ")} • Max recommended: {tool.maxRecommendedMB} MB
-              </p>
-              <input
-                ref={inputRef}
-                type="file"
-                accept={tool.accepts.join(",")}
-                multiple={Boolean(tool.multiple)}
-                className="hidden"
-                onChange={(e) => {
-                  const picked = Array.from(e.target.files ?? []);
-                  if (picked.length) setFiles(tool.multiple ? [...files, ...picked] : [picked[0]]);
+            {tool.accepts.length > 0 ? (
+              <div
+                onClick={() => inputRef.current?.click()}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const dropped = Array.from(e.dataTransfer.files);
+                  if (dropped.length) setFiles(tool.multiple ? [...files, ...dropped] : [dropped[0]]);
                 }}
-              />
-            </div>
+                className="neo-recessed flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-400/40 p-6 text-center transition hover:border-[var(--accent-1)]"
+              >
+                <Upload className="mb-2 h-8 w-8 text-[var(--accent-1)]" />
+                <p className="text-sm font-semibold">
+                  Drop {tool.multiple ? "one or more files" : "your file"} here, or click to browse
+                </p>
+                <p className="mt-1 text-xs text-[var(--text-muted)]">
+                  Accepted: {tool.accepts.join(", ")} • Max recommended: {tool.maxRecommendedMB} MB
+                </p>
+                <input
+                  ref={inputRef}
+                  type="file"
+                  accept={tool.accepts.join(",")}
+                  multiple={Boolean(tool.multiple)}
+                  className="hidden"
+                  onChange={(e) => {
+                    const picked = Array.from(e.target.files ?? []);
+                    if (picked.length) setFiles(tool.multiple ? [...files, ...picked] : [picked[0]]);
+                  }}
+                />
+              </div>
+            ) : (
+              <div className="neo-recessed rounded-2xl p-4 text-center text-xs text-[var(--text-muted)]">
+                Captures directly from your local screen or webcam via MediaRecorder — zero uploads.
+              </div>
+            )}
+
+            {tool.id === "scan-to-pdf" && (
+              <div className="neo-recessed flex flex-col gap-3 rounded-2xl p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--text-muted)]">
+                    Snap pages with your camera or drop existing photos above.
+                  </span>
+                  {!cameraActive ? (
+                    <button
+                      type="button"
+                      onClick={startCamera}
+                      className="neo-btn flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold"
+                    >
+                      <Camera className="h-3.5 w-3.5 text-[var(--accent-1)]" />
+                      Open Camera Scanner
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={snapCameraFrame}
+                        className="neo-btn-accent rounded-xl px-3 py-1.5 text-xs font-bold"
+                      >
+                        Snap Scan Photo
+                      </button>
+                      <button
+                        type="button"
+                        onClick={stopCamera}
+                        className="rounded-xl bg-slate-500/20 px-3 py-1.5 text-xs font-semibold"
+                      >
+                        Close Camera
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {cameraActive && (
+                  <video ref={videoPreviewRef} autoPlay playsInline muted className="max-h-56 w-full rounded-xl bg-black object-contain" />
+                )}
+              </div>
+            )}
 
             {files.length > 0 && (
               <div className="neo-recessed rounded-2xl p-3">
@@ -273,11 +483,30 @@ export function WorkbenchModal({ tool, initialFiles = [], onClose }: WorkbenchMo
               </div>
             )}
 
+            {(tool.id === "model-3d-inspect" || tool.id === "model-turntable") && files.length > 0 && (
+              <ModelViewerPreview file={files[0]} />
+            )}
+
+            {tool.id === "img-remove-watermark" && files.length > 0 && (
+              <MaskBrushCanvas file={files[0]} onMaskChange={setPaintedMask} />
+            )}
+
+            {tool.id === "video-remove-watermark-track" && files.length > 0 && (
+              <VideoBoxPicker
+                file={files[0]}
+                maxSecondsLimit={Number(schemaValues.maxSeconds ?? 12)}
+                box={videoBox}
+                onBoxChange={setVideoBox}
+              />
+            )}
+
             <ToolOptionsPanel
               tool={tool}
               files={files}
               opts={opts}
               setOpts={setOpts}
+              schemaValues={schemaValues}
+              setSchemaValues={setSchemaValues}
               initialReorderPages={initialReorderPages}
               inspectLoading={inspectLoading}
               inspectError={inspectError}
@@ -343,13 +572,24 @@ export function WorkbenchModal({ tool, initialFiles = [], onClose }: WorkbenchMo
                 <ShieldCheck className="h-4 w-4 text-emerald-500" />
                 Zero server uploads • Runs in Web Worker RAM
               </span>
-              <button
-                disabled={runBlocked}
-                onClick={handleRun}
-                className="neo-btn-accent rounded-2xl px-6 py-2.5 text-sm font-bold transition disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                {status === "running" ? "Processing..." : "Run Locally"}
-              </button>
+              <div className="flex items-center gap-2">
+                {status === "running" && canStopClientTask && (
+                  <button
+                    type="button"
+                    onClick={stopClientTask}
+                    className="rounded-2xl bg-rose-500 px-4 py-2.5 text-sm font-bold text-white shadow-md hover:bg-rose-600"
+                  >
+                    Stop &amp; Save
+                  </button>
+                )}
+                <button
+                  disabled={runBlocked}
+                  onClick={handleRun}
+                  className="neo-btn-accent rounded-2xl px-6 py-2.5 text-sm font-bold transition disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {status === "running" ? "Processing..." : tool.id === "video-screen-record" ? "Start Recording" : "Run Locally"}
+                </button>
+              </div>
             </div>
           </div>
         )}

@@ -1,4 +1,6 @@
 import type { ToolDefinition } from "@/config/tools-registry";
+import { decodeAudioToTransferablePcm } from "@/lib/audio-dsp-client";
+import { parseSubtitles } from "@/lib/subtitle-core";
 import type { PdfPageInfo } from "@/lib/worker-types";
 
 export interface ReorderGridItem extends PdfPageInfo {
@@ -158,12 +160,23 @@ export interface PreparedWorkerJob {
   filesCount: number;
 }
 
+export interface WorkerExtraData {
+  maskBytes?: Uint8Array;
+  maskWidth?: number;
+  maskHeight?: number;
+}
+
 export async function prepareWorkerJob(
   tool: ToolDefinition,
   files: File[],
-  opts: ToolOptionsState
+  opts: ToolOptionsState,
+  schemaValues: Record<string, string | number | boolean> = {},
+  extraData: WorkerExtraData = {}
 ): Promise<PreparedWorkerJob | null> {
-  const allowNoFile = tool.workerId === "qr-barcode-tool" && opts.qrMode === "generate";
+  const allowNoFile =
+    (tool.workerId === "qr-barcode-tool" && opts.qrMode === "generate") ||
+    (tool.id === "img-base64" && schemaValues.mode === "decode") ||
+    (tool.id === "text-to-audio" && String(schemaValues.textInput ?? "").trim().length > 0);
   if (!tool.workerId || (files.length === 0 && !allowNoFile)) return null;
 
   switch (tool.workerId) {
@@ -643,6 +656,292 @@ export async function prepareWorkerJob(
         },
         transferables: [],
         filesCount: 1,
+      };
+    }
+    case "data-engine": {
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      return {
+        createWorker: () => new Worker(new URL("@/workers/data-engine.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          ...schemaValues,
+        },
+        transferables: prepared.map((p) => p.buffer),
+        filesCount: files.length,
+      };
+    }
+    case "editor-text": {
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      return {
+        createWorker: () => new Worker(new URL("@/workers/editor-text.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          ...schemaValues,
+        },
+        transferables: prepared.map((p) => p.buffer),
+        filesCount: files.length,
+      };
+    }
+    case "ffmpeg-engine": {
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      return {
+        createWorker: () => new Worker(new URL("@/workers/ffmpeg-engine.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          ...schemaValues,
+        },
+        transferables: prepared.map((p) => p.buffer),
+        filesCount: files.length,
+      };
+    }
+    case "image-studio": {
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      return {
+        createWorker: () => new Worker(new URL("@/workers/image-studio.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          ...schemaValues,
+        },
+        transferables: prepared.map((p) => p.buffer),
+        filesCount: Math.max(1, files.length),
+      };
+    }
+    case "audio-dsp": {
+      if (tool.id === "mediainfo-inspect" || tool.id === "audio-id3-meta") {
+        const rawBuffer = await files[0].arrayBuffer();
+        return {
+          createWorker: () => new Worker(new URL("@/workers/audio-dsp.worker.ts", import.meta.url)),
+          payload: {
+            action: tool.id,
+            fileName: files[0].name,
+            rawBuffer,
+            ...schemaValues,
+          },
+          transferables: [rawBuffer],
+          filesCount: 1,
+        };
+      }
+      const pcm = await decodeAudioToTransferablePcm(files[0]);
+      return {
+        createWorker: () => new Worker(new URL("@/workers/audio-dsp.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          fileName: files[0].name,
+          sampleRate: pcm.sampleRate,
+          channels: pcm.channels,
+          ...schemaValues,
+        },
+        transferables: pcm.transferables,
+        filesCount: 1,
+      };
+    }
+    case "pdf-advanced": {
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      return {
+        createWorker: () => new Worker(new URL("@/workers/pdf-advanced.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          ...schemaValues,
+        },
+        transferables: prepared.map((p) => p.buffer),
+        filesCount: files.length,
+      };
+    }
+    case "office-ebook": {
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      return {
+        createWorker: () => new Worker(new URL("@/workers/office-ebook.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          ...schemaValues,
+        },
+        transferables: prepared.map((p) => p.buffer),
+        filesCount: files.length,
+      };
+    }
+    case "design-font": {
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      return {
+        createWorker: () => new Worker(new URL("@/workers/design-font.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          ...schemaValues,
+        },
+        transferables: prepared.map((p) => p.buffer),
+        filesCount: files.length,
+      };
+    }
+    case "sqlite-engine": {
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      return {
+        createWorker: () => new Worker(new URL("@/workers/sqlite-engine.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          ...schemaValues,
+        },
+        transferables: prepared.map((p) => p.buffer),
+        filesCount: files.length,
+      };
+    }
+    case "three-3d": {
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      return {
+        createWorker: () => new Worker(new URL("@/workers/three-3d.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          ...schemaValues,
+        },
+        transferables: prepared.map((p) => p.buffer),
+        filesCount: files.length,
+      };
+    }
+    case "ai-ocr-nlp": {
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      let builtinOutput = "";
+      let builtinTranslatedLines: string[] | undefined;
+
+      if (tool.id === "pdf-ai-local" && files[0] && !files[0].name.toLowerCase().endsWith(".pdf")) {
+        const { tryBrowserBuiltinLanguageAi } = await import("@/lib/ai-client-helpers");
+        const rawTxt = await files[0].text();
+        const res = await tryBrowserBuiltinLanguageAi({
+          mode: schemaValues.task === "translate" ? "translate" : "summarize",
+          text: rawTxt,
+          sourceLang: String(schemaValues.sourceLang || "en"),
+          targetLang: String(schemaValues.targetLang || "es"),
+        });
+        if (res) builtinOutput = res;
+      } else if (tool.id === "subtitle-translate" && files[0]) {
+        const { tryBrowserBuiltinLanguageAi } = await import("@/lib/ai-client-helpers");
+        const rawTxt = await files[0].text();
+        const { cues } = parseSubtitles(files[0].name, rawTxt);
+        if (cues.length > 0) {
+          const firstProbe = await tryBrowserBuiltinLanguageAi({
+            mode: "translate",
+            text: cues[0].text,
+            sourceLang: String(schemaValues.sourceLang || "en"),
+            targetLang: String(schemaValues.targetLang || "es"),
+          });
+          if (firstProbe) {
+            const lines: string[] = [firstProbe];
+            for (let i = 1; i < cues.length; i++) {
+              const t = await tryBrowserBuiltinLanguageAi({
+                mode: "translate",
+                text: cues[i].text,
+                sourceLang: String(schemaValues.sourceLang || "en"),
+                targetLang: String(schemaValues.targetLang || "es"),
+              });
+              lines.push(t || cues[i].text);
+            }
+            builtinTranslatedLines = lines;
+          }
+        }
+      }
+
+      return {
+        createWorker: () => new Worker(new URL("@/workers/ai-ocr-nlp.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          ...schemaValues,
+          builtinOutput,
+          builtinTranslatedLines,
+        },
+        transferables: prepared.map((p) => p.buffer),
+        filesCount: files.length,
+      };
+    }
+    case "ai-vision-audio": {
+      if (tool.id === "audio-to-text" || tool.id === "video-to-text") {
+        const { extractMono16kPcm } = await import("@/lib/ai-client-helpers");
+        const pcm = await extractMono16kPcm(files[0]);
+        const pcmCopy = new Float32Array(pcm.samples);
+        return {
+          createWorker: () =>
+            new Worker(new URL("@/workers/ai-vision-audio.worker.ts", import.meta.url)),
+          payload: {
+            action: tool.id,
+            files: [],
+            fileName: files[0].name,
+            sampleRate: pcm.sampleRate,
+            pcmBuffer: pcmCopy.buffer,
+            ...schemaValues,
+          },
+          transferables: [pcmCopy.buffer],
+          filesCount: 1,
+        };
+      }
+
+      if (tool.id === "audio-vocal-split") {
+        const pcm = await decodeAudioToTransferablePcm(files[0]);
+        return {
+          createWorker: () =>
+            new Worker(new URL("@/workers/ai-vision-audio.worker.ts", import.meta.url)),
+          payload: {
+            action: tool.id,
+            files: [],
+            fileName: files[0].name,
+            sampleRate: pcm.sampleRate,
+            channels: pcm.channels,
+            ...schemaValues,
+          },
+          transferables: pcm.transferables,
+          filesCount: 1,
+        };
+      }
+
+      const prepared = await Promise.all(
+        files.map(async (f) => ({ name: f.name, type: f.type, buffer: await f.arrayBuffer() }))
+      );
+      const transferables: ArrayBuffer[] = prepared.map((p) => p.buffer);
+      let maskBuffer: ArrayBuffer | undefined;
+      if (tool.id === "img-remove-watermark" && extraData.maskBytes) {
+        const copy = new Uint8Array(extraData.maskBytes);
+        maskBuffer = copy.buffer;
+        transferables.push(maskBuffer);
+      }
+
+      return {
+        createWorker: () =>
+          new Worker(new URL("@/workers/ai-vision-audio.worker.ts", import.meta.url)),
+        payload: {
+          action: tool.id,
+          files: prepared,
+          maskBuffer,
+          maskWidth: extraData.maskWidth,
+          maskHeight: extraData.maskHeight,
+          ...schemaValues,
+        },
+        transferables,
+        filesCount: Math.max(1, files.length),
       };
     }
     default:

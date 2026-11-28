@@ -20,6 +20,8 @@ interface ToolOptionsPanelProps {
   files: File[];
   opts: ToolOptionsState;
   setOpts: React.Dispatch<React.SetStateAction<ToolOptionsState>>;
+  schemaValues: Record<string, string | number | boolean>;
+  setSchemaValues: React.Dispatch<React.SetStateAction<Record<string, string | number | boolean>>>;
   initialReorderPages: ReorderGridItem[];
   inspectLoading: boolean;
   inspectError: string | null;
@@ -32,6 +34,8 @@ export function ToolOptionsPanel({
   files,
   opts,
   setOpts,
+  schemaValues,
+  setSchemaValues,
   initialReorderPages,
   inspectLoading,
   inspectError,
@@ -69,6 +73,121 @@ export function ToolOptionsPanel({
       reorderPages: prev.reorderPages.filter((_, idx) => idx !== index),
     }));
   };
+
+  if (tool.optionsSchema && tool.optionsSchema.length > 0) {
+    return (
+      <div className="neo-recessed grid grid-cols-1 gap-3 rounded-2xl p-4 sm:grid-cols-2">
+        {tool.optionsSchema.map((field) => {
+          const val = schemaValues[field.key] ?? field.defaultValue;
+          if (field.type === "toggle") {
+            return (
+              <label
+                key={field.key}
+                className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-400/20 px-3 py-2 text-xs font-semibold"
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(val)}
+                  onChange={(e) =>
+                    setSchemaValues((prev) => ({ ...prev, [field.key]: e.target.checked }))
+                  }
+                  className="accent-[var(--accent-1)]"
+                />
+                {field.label}
+              </label>
+            );
+          }
+
+          if (field.type === "select") {
+            return (
+              <div key={field.key}>
+                <label className="text-xs font-bold">{field.label}</label>
+                <select
+                  value={String(val)}
+                  onChange={(e) =>
+                    setSchemaValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-400/30 bg-transparent px-3 py-2 text-xs"
+                >
+                  {field.options.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            );
+          }
+
+          if (field.type === "range") {
+            return (
+              <div key={field.key}>
+                <label className="text-xs font-bold">
+                  {field.label}: {String(val)}
+                  {field.unit ? ` ${field.unit}` : ""}
+                </label>
+                <input
+                  type="range"
+                  min={field.min ?? 0}
+                  max={field.max ?? 100}
+                  step={field.step ?? 1}
+                  value={Number(val)}
+                  onChange={(e) =>
+                    setSchemaValues((prev) => ({ ...prev, [field.key]: Number(e.target.value) }))
+                  }
+                  className="mt-2 w-full accent-[var(--accent-1)]"
+                />
+              </div>
+            );
+          }
+
+          if (field.type === "number") {
+            return (
+              <div key={field.key}>
+                <label className="text-xs font-bold">
+                  {field.label}
+                  {field.unit ? ` (${field.unit})` : ""}
+                </label>
+                <input
+                  type="number"
+                  min={field.min}
+                  max={field.max}
+                  step={field.step ?? 1}
+                  value={Number(val)}
+                  onChange={(e) =>
+                    setSchemaValues((prev) => ({ ...prev, [field.key]: Number(e.target.value) }))
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-400/30 bg-transparent px-3 py-2 text-xs"
+                />
+              </div>
+            );
+          }
+
+          if (field.type === "text") {
+            return (
+              <div key={field.key}>
+                <label className="text-xs font-bold">
+                  {field.label}
+                  {field.required ? " (Required)" : ""}
+                </label>
+                <input
+                  type="text"
+                  value={String(val)}
+                  placeholder={field.placeholder}
+                  onChange={(e) =>
+                    setSchemaValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-400/30 bg-transparent px-3 py-2 text-xs"
+                />
+              </div>
+            );
+          }
+
+          return null;
+        })}
+      </div>
+    );
+  }
 
   switch (tool.workerId) {
     case "pdf-split":
